@@ -46,6 +46,7 @@ export function initDb(dbPath?: string): Database.Database {
   migrateModelsV9(db);
   migrateModelsV10(db);
   migrateModelsV11(db);
+  migrateModelsV12(db);
   ensureUnifiedKey(db);
 
   console.log(`Database initialized at ${resolvedPath}`);
@@ -435,7 +436,7 @@ function migrateModelsV4(db: Database.Database) {
   // 3) Field corrections verified via primary sources + live probe
   db.prepare(`UPDATE models SET tpm_limit = 12000 WHERE platform = 'groq' AND model_id = 'llama-3.3-70b-versatile'`).run();
   db.prepare(`UPDATE models SET rpd_limit = 20 WHERE platform = 'sambanova' AND model_id = 'Meta-Llama-3.3-70B-Instruct'`).run();
-  db.prepare(`UPDATE models SET rpd_limit = 14400 WHERE platform = 'cerebras' AND model_id = 'qwen-3-235b-a22b-instruct-2507'`).run();
+  db.prepare(`UPDATE fallback_config SET priority = 6 WHERE model_db_id = (SELECT id FROM models WHERE platform = 'cerebras' AND model_id = 'qwen-3-235b-a22b-instruct-2507')`).run();
   db.prepare(`UPDATE models SET rpd_limit = 250, monthly_token_budget = '~25M' WHERE platform = 'google' AND model_id = 'gemini-2.5-flash'`).run();
   // gemini-2.5-pro is at-risk: April 2026 Google moved Pro-class off free tier in practice.
   // Our live probe hit "quota exceeded" immediately. Cut rpd in half to reduce 429 blast radius.
@@ -927,6 +928,39 @@ function migrateModelsV11(db: Database.Database) {
     }
   });
   apply();
+}
+
+/**
+ * V12 (2026-06-04): the chain returned "no working model" for every auto-routed
+ * request. Root cause confirmed by direct upstream probes (proxy bypassed):
+ *  - cerebras `qwen-3-235b-a22b-instruct-2507` (introduced by V11's rename) is a
+ *    DEAD id — Cerebras /v1/chat/completions returns HTTP 404 model_not_found
+ *    ("does not exist or you do not have access"). Cerebras' live free catalog is
+ *    only `zai-glm-4.7` and `gpt-oss-120b`. This was the first key-having route
+ *    in the chain, and the proxy treated 404 as non-retryable, so the whole
+ *    fallback chain short-circuited to a 502 before reaching the working
+ *    google/groq routes below it. (The 404-as-retryable fix lives in proxy.ts.)
+ *
+ * Fix: disable the dead cerebras id, and pin the verified-working
+ * groq/llama-3.3-70b-versatile (direct probe: HTTP 200 + real content; 3 healthy
+ * keys; 1000 RPD) to the top of the fallback chain. Idempotent / re-runnable.
+ */
+function migrateModelsV12(db: Database.Database) {
+  // 1) Disable the dead Cerebras model id (404 model_not_found on the live API).
+  db.prepare(`
+    UPDATE models SET enabled = 0
+     WHERE platform = 'cerebras' AND model_id = 'qwen-3-235b-a22b-instruct-2507'
+  `).run();
+
+  // 2) Pin a verified-working free route to the top of the chain.
+  //    priority 0 sorts ahead of every existing row (previous min was 1).
+  db.prepare(`
+    UPDATE fallback_config SET priority = 0, enabled = 1
+     WHERE model_db_id = (
+       SELECT id FROM models
+        WHERE platform = 'groq' AND model_id = 'llama-3.3-70b-versatile'
+     )
+  `).run();
 }
 
 function ensureUnifiedKey(db: Database.Database) {
