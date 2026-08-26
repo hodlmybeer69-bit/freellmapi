@@ -4,6 +4,7 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 import type { ChatMessage } from '@freellmapi/shared/types.js';
 import { routeRequest, recordRateLimitHit, recordSuccess, type RouteResult } from '../services/router.js';
+import type { ChatContentPart } from '@freellmapi/shared/types.js';
 import { recordRequest, recordTokens, setCooldown } from '../services/ratelimit.js';
 import { canSpendPaid, estimateCostUsd, recordPaidSpend, getSpentTodayUsd, getDailyCapUsd } from '../services/paidGuard.js';
 import { getDb, getUnifiedApiKey } from '../db/index.js';
@@ -147,9 +148,28 @@ const systemMessageSchema = z.object({
   name: z.string().optional(),
 });
 
+// Multimodaal: een user-bericht is óf een kale string, óf een lijst delen.
+// Alleen `data:image/...;base64,` gaat erdoor. Een http(s)-URL wordt geweigerd
+// en niet opgehaald: de gateway draait binnen ons netwerk, dus zelf fetchen
+// zou een SSRF-oppervlak openen dat we hier niet nodig hebben.
+const DATA_URL_RE = /^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/]+=*$/;
+
+const contentPartSchema = z.union([
+  z.object({ type: z.literal('text'), text: z.string() }),
+  z.object({
+    type: z.literal('image_url'),
+    image_url: z.object({
+      url: z.string().refine(u => DATA_URL_RE.test(u), {
+        message: 'image_url.url must be a data:image/...;base64,... URL (remote URLs are not fetched by this gateway)',
+      }),
+      detail: z.enum(['low', 'high', 'auto']).optional(),
+    }),
+  }),
+]);
+
 const userMessageSchema = z.object({
   role: z.literal('user'),
-  content: z.string(),
+  content: z.union([z.string(), z.array(contentPartSchema).min(1)]),
   name: z.string().optional(),
 });
 
@@ -348,14 +368,38 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     if (typeof v === 'string') return v.length;
     try { return JSON.stringify(v).length; } catch { return 0; }
   };
+  // Een afbeelding is GEEN tekst. Zou je de base64 als karakters tellen, dan
+  // schat een foto van 1 MB ~250.000 tokens en valt elke route af op zijn
+  // TPM-limiet — de aanvraag krijgt dan 429 terwijl er niets aan de hand is.
+  // Providers rekenen een plaatje af als een vast blok; 1.200 is de ruime kant
+  // van wat Gemini/GPT-4o voor een enkel beeld in rekening brengen.
+  const TOKENS_PER_IMAGE = 1200;
+  const contentTokens = (v: unknown): number => {
+    if (Array.isArray(v)) {
+      return (v as ChatContentPart[]).reduce((n, part) => {
+        if (part?.type === 'image_url') return n + TOKENS_PER_IMAGE;
+        return n + Math.ceil(charLen((part as { text?: string })?.text) / 4);
+      }, 0);
+    }
+    return Math.ceil(charLen(v) / 4);
+  };
   const estimatedInputTokens = messages.reduce((sum, m) => {
-    let chars = charLen(m.content);
-    if (m.role === 'assistant' && m.tool_calls) chars += charLen(m.tool_calls);
-    return sum + Math.ceil(chars / 4);
+    let tokens = contentTokens(m.content);
+    if (m.role === 'assistant' && m.tool_calls) tokens += Math.ceil(charLen(m.tool_calls) / 4);
+    return sum + tokens;
   }, 0);
   // Tool/function definitions are part of the prompt the model is billed for.
   const estimatedToolTokens = tools ? Math.ceil(charLen(tools) / 4) : 0;
   const estimatedTotal = estimatedInputTokens + estimatedToolTokens + (max_tokens ?? 1000);
+
+  // Draagt deze aanvraag een afbeelding? Zo ja, dan mag hij ALLEEN naar een
+  // model dat beeld kan lezen. Een tekstmodel weigert zo'n verzoek namelijk
+  // niet: het krijgt het beeld nooit te zien en verzint een antwoord over
+  // niets. Dat is precies de stille kwaliteits-noodgreep die we niet willen —
+  // liever een harde 400 dan een plausibel verzonnen oordeel.
+  const requireVision = messages.some(
+    m => Array.isArray(m.content) && (m.content as ChatContentPart[]).some(part => part?.type === 'image_url')
+  );
 
   // Explicit `model` field pins routing. If the catalog has no enabled row
   // matching the requested id, return 400 — silently auto-routing to a
@@ -368,7 +412,20 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   let requestedModelIsPaid = false;
   if (requestedModel) {
     const db = getDb();
-    const enabled = db.prepare('SELECT id, is_paid FROM models WHERE model_id = ? AND enabled = 1').get(requestedModel) as { id: number; is_paid: number } | undefined;
+    const enabled = db.prepare('SELECT id, is_paid, supports_vision FROM models WHERE model_id = ? AND enabled = 1').get(requestedModel) as { id: number; is_paid: number; supports_vision: number } | undefined;
+    if (enabled && requireVision && !enabled.supports_vision) {
+      // Expliciet gevraagd model kan geen beeld: zeggen wat er mis is, niet
+      // stilletjes naar een ander model afbuigen (dat verbergt de fout tot in
+      // de uitkomst).
+      res.status(400).json({
+        error: {
+          message: `Model '${requestedModel}' cannot read images. Call /v1/models and pick one with supports_vision, or omit 'model' to auto-route.`,
+          type: 'invalid_request_error',
+          code: 'model_lacks_vision',
+        },
+      });
+      return;
+    }
     if (enabled) {
       preferredModel = enabled.id;
       requestedModelIsPaid = !!enabled.is_paid;
@@ -403,7 +460,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     let route: RouteResult;
     try {
-      route = routeRequest(estimatedTotal, skipKeys.size > 0 ? skipKeys : undefined, preferredModel, allowPaid);
+      route = routeRequest(estimatedTotal, skipKeys.size > 0 ? skipKeys : undefined, preferredModel, allowPaid, requireVision);
     } catch (err: any) {
       // Free routes exhausted. Escalate to the paid last-resort tier once, if
       // the cap allows, before surfacing an error to the client.

@@ -8,11 +8,13 @@ import type {
   TokenUsage,
 } from '@freellmapi/shared/types.js';
 import { BaseProvider, type CompletionOptions } from './base.js';
+import type { ChatContentPart } from '@freellmapi/shared/types.js';
 
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
 interface GeminiPart {
   text?: string;
+  inlineData?: { mimeType: string; data: string };
   thoughtSignature?: string;
   functionCall?: {
     id?: string;
@@ -67,6 +69,47 @@ function toGeminiFinishReason(finishReason?: string): string {
   return 'stop';
 }
 
+// Gemini's Schema proto accepts only a subset of JSON Schema. Anything outside
+// this allowlist (additionalProperties, $schema, $defs, …) makes the API
+// reject the whole request with HTTP 400 "Unknown name".
+const GEMINI_SCHEMA_FIELDS = new Set([
+  'type', 'format', 'title', 'description', 'nullable', 'default', 'enum',
+  'items', 'minItems', 'maxItems', 'properties', 'required', 'propertyOrdering',
+  'minimum', 'maximum', 'minLength', 'maxLength', 'pattern', 'example', 'anyOf',
+]);
+
+function sanitizeGeminiSchema(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(sanitizeGeminiSchema);
+  if (!schema || typeof schema !== 'object') return schema;
+
+  const src = schema as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+
+  for (const [key, value] of Object.entries(src)) {
+    // OpenAI 'oneOf' has no Gemini equivalent; 'anyOf' is the closest match.
+    const mappedKey = key === 'oneOf' ? 'anyOf' : key;
+    if (!GEMINI_SCHEMA_FIELDS.has(mappedKey)) continue;
+
+    if (mappedKey === 'type' && Array.isArray(value)) {
+      // JSON Schema nullable style: { type: ['string', 'null'] } —
+      // Gemini's proto wants a single type plus nullable: true.
+      const nonNull = value.filter(v => v !== 'null');
+      out.type = nonNull[0] ?? 'string';
+      if (nonNull.length !== value.length) out.nullable = true;
+    } else if (mappedKey === 'properties' && value && typeof value === 'object') {
+      out.properties = Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, sanitizeGeminiSchema(v)]),
+      );
+    } else if (mappedKey === 'items' || mappedKey === 'anyOf') {
+      out[mappedKey] = sanitizeGeminiSchema(value);
+    } else {
+      out[mappedKey] = value;
+    }
+  }
+
+  return out;
+}
+
 function toGeminiTools(tools?: ChatToolDefinition[]): Array<{ functionDeclarations: Array<Record<string, unknown>> }> | undefined {
   if (!tools || tools.length === 0) return undefined;
 
@@ -74,7 +117,7 @@ function toGeminiTools(tools?: ChatToolDefinition[]): Array<{ functionDeclaratio
     functionDeclarations: tools.map(t => ({
       name: t.function.name,
       description: t.function.description,
-      parameters: t.function.parameters,
+      parameters: sanitizeGeminiSchema(t.function.parameters),
     })),
   }];
 }
@@ -158,6 +201,27 @@ function toGeminiContents(messages: ChatMessage[]) {
             },
           }],
         };
+      }
+
+      // Multimodaal user-bericht. Vóór deze omzetting werd élke niet-string
+      // inhoud een LEEG tekstdeel: Gemini kreeg het beeld nooit te zien en
+      // antwoordde over niets. Nu wordt een data:-URL een inlineData-deel.
+      if (Array.isArray(m.content)) {
+        const parts: GeminiPart[] = [];
+        for (const part of m.content as ChatContentPart[]) {
+          if (part?.type === 'text') {
+            if (part.text.length > 0) parts.push({ text: part.text });
+          } else if (part?.type === 'image_url') {
+            const match = /^data:([^;]+);base64,(.+)$/.exec(part.image_url.url);
+            // Geen match = geen deel. De proxy laat alleen data:-URL's door, dus
+            // dit is een programmeerfout hier, geen invoerfout — en een stil
+            // leeg tekstdeel is precies wat we net hebben weggehaald.
+            if (!match) throw new Error('google: image_url is not a data: URL — the proxy schema should have rejected this');
+            parts.push({ inlineData: { mimeType: match[1], data: match[2] } });
+          }
+        }
+        if (parts.length === 0) return null;
+        return { role: 'user', parts };
       }
 
       return {

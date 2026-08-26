@@ -13,6 +13,8 @@ interface ModelRow {
   rpd_limit: number | null;
   tpm_limit: number | null;
   tpd_limit: number | null;
+  is_paid: number;
+  supports_vision: number;
 }
 
 interface KeyRow {
@@ -39,6 +41,7 @@ export interface RouteResult {
   keyId: number;
   platform: string;
   displayName: string;
+  isPaid: boolean;
 }
 
 // Round-robin index per platform
@@ -131,7 +134,7 @@ export function getAllPenalties(): Array<{ modelDbId: number; count: number; pen
  * @param skipKeys - set of "platform:modelId:keyId" to skip (failed on this request)
  * @param preferredModelDbId - try this model first (sticky session)
  */
-export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, preferredModelDbId?: number): RouteResult {
+export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, preferredModelDbId?: number, allowPaid = false, requireVision = false): RouteResult {
   const db = getDb();
 
   // Get fallback chain ordered by priority
@@ -162,6 +165,16 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
     // Get model details
     const model = db.prepare('SELECT * FROM models WHERE id = ? AND enabled = 1').get(entry.model_db_id) as ModelRow | undefined;
     if (!model) continue;
+
+    // Paid models are the last resort: only routed to when the caller explicitly
+    // opts in (i.e. all free routes were already exhausted AND the spend cap
+    // allows). Skip them on every normal/free pass.
+    if (model.is_paid && !allowPaid) continue;
+
+    // Draagt de aanvraag een afbeelding, dan valt elk model af dat geen beeld
+    // kan lezen. Zo'n model zou niet weigeren maar het beeld negeren en een
+    // antwoord verzinnen — een fout die pas in de uitkomst zichtbaar wordt.
+    if (requireVision && !model.supports_vision) continue;
 
     // Check if we have a provider for this platform
     const provider = getProvider(model.platform as any);
@@ -211,6 +224,7 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
         keyId: key.id,
         platform: model.platform,
         displayName: model.display_name,
+        isPaid: !!model.is_paid,
       };
     }
 
@@ -223,7 +237,11 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
     // in the `sortedChain` for THIS specific request.
   }
 
-  const err = new Error('All models exhausted. Add more API keys or wait for rate limits to reset.') as any;
+  const err = new Error(
+    requireVision
+      ? 'No vision-capable model is available. This request contains an image; enable a model with supports_vision (e.g. a Gemini flash route) or add a working key for one.'
+      : 'All models exhausted. Add more API keys or wait for rate limits to reset.'
+  ) as any;
   err.status = 429;
   throw err;
 }

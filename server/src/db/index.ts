@@ -47,6 +47,7 @@ export function initDb(dbPath?: string): Database.Database {
   migrateModelsV10(db);
   migrateModelsV11(db);
   migrateModelsV12(db);
+  migrateModelsV13(db);
   ensureUnifiedKey(db);
 
   console.log(`Database initialized at ${resolvedPath}`);
@@ -961,6 +962,88 @@ function migrateModelsV12(db: Database.Database) {
         WHERE platform = 'groq' AND model_id = 'llama-3.3-70b-versatile'
      )
   `).run();
+}
+
+function migrateModelsV13(db: Database.Database) {
+  // ── Part A: routing reorder ───────────────────────────────────────────────
+  // Only 3 platforms have keys by default (groq, google, cerebras) plus
+  // openrouter once its key is added. The previous chain buried the best free
+  // workhorses: cerebras gpt-oss-120b (60k TPM, ~1000 rpd) sat at priority 104,
+  // while google gemini (rpd **20** — exhausts after 2-3 agentic runs) and
+  // groq (6-12k TPM — too small for big tool-call turns) led. Promote the
+  // high-capacity routes so a big agentic turn lands on cerebras/openrouter
+  // BEFORE burning gemini's tiny daily quota. Token-limit routing still skips
+  // small-TPM models for oversized requests automatically.
+  const setPriority = (platform: string, modelId: string, priority: number) => {
+    db.prepare(`
+      UPDATE fallback_config SET priority = ?, enabled = 1
+       WHERE model_db_id = (SELECT id FROM models WHERE platform = ? AND model_id = ?)
+    `).run(priority, platform, modelId);
+  };
+  setPriority('cerebras', 'gpt-oss-120b', 1);                  // 60k TPM, strong, big-ish context
+  setPriority('groq', 'llama-3.3-70b-versatile', 2);          // fast, small turns (TPM-guarded)
+  setPriority('openrouter', 'openai/gpt-oss-120b:free', 3);   // big context backup (200 rpd)
+  setPriority('openrouter', 'z-ai/glm-4.5-air:free', 4);      // big context backup
+  setPriority('cerebras', 'llama3.1-8b', 5);                  // fast fallback
+  setPriority('google', 'gemini-2.5-flash', 6);              // 250k TPM but rpd 20 — reserve
+  setPriority('google', 'gemini-2.5-flash-lite', 7);
+
+  // ── Part B: paid last-resort tier ─────────────────────────────────────────
+  // Add an is_paid flag (router skips paid models unless explicitly allowed)
+  // and one cheap paid OpenRouter model that only fires after ALL free routes
+  // are exhausted, gated by a daily USD cap (see services/paidGuard.ts).
+  const cols = db.prepare(`PRAGMA table_info(models)`).all() as { name: string }[];
+  if (!cols.some(c => c.name === 'is_paid')) {
+    db.exec(`ALTER TABLE models ADD COLUMN is_paid INTEGER NOT NULL DEFAULT 0`);
+  }
+
+  // ── Beeld-capaciteit ──────────────────────────────────────────────────────
+  // Default 0: een model kan pas beeld als we dat GEMETEN hebben. Een verkeerde
+  // 1 hier is duur — de router stuurt het beeld dan naar een tekstmodel, dat
+  // niet weigert maar een antwoord over niets verzint. De lijst hieronder is
+  // gezet met `server/tools/probe_vision.mjs`, die elk model een echte foto
+  // stuurt en alleen doorlaat wat aantoonbaar antwoordt.
+  //
+  // Gemeten 26-8 via de live gateway, met twee beelden waarvan het antwoord
+  // vaststaat: een portret (-> "1") en een effen vlak (-> "0"). Alle zes de
+  // gratis routes hadden beide goed. Let op bij het hermeten: met een krappe
+  // max_tokens (30) gaven vijf van de zes een LEEG antwoord — de denk-voorloop
+  // eet het budget op voordat het cijfer komt. Dat leest als "kan geen beeld"
+  // terwijl het model prima ziet; geef een vision-aanroep dus ruimte.
+  // De openrouter-route is BETAALD en daarom niet gemeten (zelfde model als de
+  // google-route erboven); hij vuurt sowieso alleen als laatste redmiddel.
+  if (!cols.some(c => c.name === 'supports_vision')) {
+    db.exec(`ALTER TABLE models ADD COLUMN supports_vision INTEGER NOT NULL DEFAULT 0`);
+  }
+  const VISION_MODELS: Array<[string, string]> = [
+    ['google', 'gemini-2.5-flash'],
+    ['google', 'gemini-2.5-flash-lite'],
+    ['google', 'gemini-3-flash-preview'],
+    ['google', 'gemini-3.1-flash-lite-preview'],
+    ['google', 'gemini-3.1-pro-preview'],
+    ['openrouter', 'google/gemini-2.5-flash'],
+    ['github', 'gpt-4o'],
+  ];
+  const markVision = db.prepare(
+    `UPDATE models SET supports_vision = 1 WHERE platform = ? AND model_id = ?`
+  );
+  for (const [platform, modelId] of VISION_MODELS) markVision.run(platform, modelId);
+  db.prepare(`
+    INSERT OR IGNORE INTO models
+      (platform, model_id, display_name, intelligence_rank, speed_rank, size_label,
+       rpm_limit, rpd_limit, tpm_limit, tpd_limit, monthly_token_budget, context_window, enabled, is_paid)
+    VALUES ('openrouter', 'google/gemini-2.5-flash', 'Gemini 2.5 Flash (paid, last-resort)',
+            4, 5, 'Large', null, null, null, null, 'paid', 1048576, 1, 1)
+  `).run();
+  db.prepare(`UPDATE models SET is_paid = 1 WHERE platform = 'openrouter' AND model_id = 'google/gemini-2.5-flash'`).run();
+  // Bottom-of-chain priority so it's the very last thing considered.
+  db.prepare(`
+    INSERT OR IGNORE INTO fallback_config (model_db_id, priority, enabled)
+    SELECT id, 500, 1 FROM models WHERE platform = 'openrouter' AND model_id = 'google/gemini-2.5-flash'
+  `).run();
+
+  // Default daily spend cap (USD). Override via the settings table / API.
+  db.prepare(`INSERT OR IGNORE INTO settings (key, value) VALUES ('paid_daily_cap_usd', '1.0')`).run();
 }
 
 function ensureUnifiedKey(db: Database.Database) {

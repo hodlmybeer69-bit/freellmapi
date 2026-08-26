@@ -106,9 +106,27 @@ export type ChatToolChoice =
     };
   };
 
+/**
+ * Multimodale inhoud (OpenAI-vorm). Een user-bericht is óf een kale string, óf
+ * een lijst delen waarvan er één een afbeelding kan zijn. Alleen `data:`-URL's
+ * worden doorgelaten: een http-URL zou de gateway een fetcher maken en daarmee
+ * een SSRF-oppervlak (de proxy draait binnen ons netwerk).
+ */
+export interface ChatContentPartText {
+  type: 'text';
+  text: string;
+}
+
+export interface ChatContentPartImage {
+  type: 'image_url';
+  image_url: { url: string; detail?: 'low' | 'high' | 'auto' };
+}
+
+export type ChatContentPart = ChatContentPartText | ChatContentPartImage;
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string | null;
+  content: string | ChatContentPart[] | null;
   name?: string;
   tool_call_id?: string;
   tool_calls?: ChatToolCall[];

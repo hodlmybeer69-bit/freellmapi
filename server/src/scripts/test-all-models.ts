@@ -46,7 +46,10 @@ for (const row of models) {
   const start = Date.now();
   try {
     const res = await provider.chatCompletion(apiKey, [{ role: 'user', content: 'hi' }], row.model_id, { max_tokens: 5 });
-    const reply = res.choices?.[0]?.message?.content?.slice(0, 40) ?? '';
+    // content is sinds de multimodale uitbreiding string | delen | null; een
+    // antwoord is in de praktijk altijd tekst, maar het type dwingt de check af.
+    const raw = res.choices?.[0]?.message?.content;
+    const reply = typeof raw === 'string' ? raw.slice(0, 40) : '';
     results.push({ row, ok: true, ms: Date.now() - start, reply });
   } catch (err: any) {
     results.push({ row, ok: false, ms: Date.now() - start, error: String(err?.message ?? err).slice(0, 200) });
