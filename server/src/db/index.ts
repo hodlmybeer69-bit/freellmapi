@@ -707,6 +707,10 @@ function migrateModelsV7(db: Database.Database) {
     ['openrouter', 'poolside/laguna-m.1:free',                               'Poolside Laguna M.1 (free)',               13, 9,  'Large',    20, 200, null, null, '~6M', 131072],
     ['openrouter', 'google/gemma-4-26b-a4b-it:free',                         'Gemma 4 26B-A4B (free)',                   22, 9,  'Medium',   20, 200, null, null, '~6M', 262144],
     ['openrouter', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',     'Nemotron 3 Nano 30B Reasoning (free)',     23, 9,  'Medium',   20, 200, null, null, '~6M', 262144],
+    // 4-11: opvolgers van nemotron-3-super-120b (uit OpenRouters gratis lijst). Gemeten met de
+    // make_demo-prompt: ultra 35s, super-vl 41s, volledig schema. make_demo pint ze.
+    ['openrouter', 'nvidia/nemotron-3-ultra-550b-a55b:free',                 'Nemotron 3 Ultra 550B (free)',             18, 9,  'Large',    20, 200, null, null, '~6M', 1000000],
+    ['openrouter', 'nvidia/nemotron-3.5-super-vl:free',                      'Nemotron 3.5 Super VL (free)',             21, 9,  'Large',    20, 200, null, null, '~6M', 1000000],
     ['openrouter', 'poolside/laguna-xs.2:free',                              'Poolside Laguna XS.2 (free)',              26, 10, 'Medium',   20, 200, null, null, '~6M', 131072],
     ['openrouter', 'nvidia/nemotron-nano-9b-v2:free',                        'Nemotron Nano 9B v2 (free)',               28, 10, 'Medium',   20, 200, null, null, '~6M', 128000],
     ['openrouter', 'liquid/lfm-2.5-1.2b-thinking:free',                      'Liquid LFM 2.5 1.2B Thinking (free)',      30, 10, 'Small',    20, 200, null, null, '~6M', 32768],
