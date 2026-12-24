@@ -81,6 +81,8 @@ export interface ChatToolCall {
   type: 'function';
   function: ChatToolCallFunction;
   thought_signature?: string;
+  /** Gemini's eigen OpenAI-compat-vorm (25-12): LiveKit e.a. sturen alleen dit veld terug. */
+  extra_content?: { google?: { thought_signature?: string } };
 }
 
 export interface ChatToolFunctionDefinition {

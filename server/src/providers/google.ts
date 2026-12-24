@@ -166,9 +166,18 @@ function toGeminiContents(messages: ChatMessage[]) {
           parts.push({ text: m.content });
         }
 
+        let firstCall = true;
         for (const call of m.tool_calls ?? []) {
+          // Gemini eist (sinds eind 2026 ook 2.5-flash, gemeten 25-12: 400 "Function call is
+          // missing a thought_signature") een handtekening op de EERSTE functionCall van elke
+          // stap. Kwijtgeraakt (client dropte het veld) of nooit gehad (call kwam van een ander
+          // model, bv. Groq in een fallback-keten): Google's gedocumenteerde dummy.
+          const sig = call.thought_signature
+            ?? call.extra_content?.google?.thought_signature
+            ?? (firstCall ? SKIP_THOUGHT_SIGNATURE : undefined);
+          firstCall = false;
           parts.push({
-            thoughtSignature: call.thought_signature,
+            thoughtSignature: sig,
             functionCall: {
               id: call.id,
               name: call.function.name,
@@ -239,6 +248,9 @@ function toGeminiContents(messages: ChatMessage[]) {
   };
 }
 
+/** Google's dummy voor een functionCall zonder (bewaarde) handtekening — 25-12 getest: 400 → 200. */
+export const SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
+
 function extractToolCalls(parts: GeminiPart[] | undefined): ChatToolCall[] {
   const calls: ChatToolCall[] = [];
   if (!parts) return calls;
@@ -256,6 +268,9 @@ function extractToolCalls(parts: GeminiPart[] | undefined): ChatToolCall[] {
         arguments: normalizeGeminiArgs(part.functionCall.args),
       },
       thought_signature: part.thoughtSignature,
+      ...(part.thoughtSignature
+        ? { extra_content: { google: { thought_signature: part.thoughtSignature } } }
+        : {}),
     });
   }
 

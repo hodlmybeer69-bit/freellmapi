@@ -140,6 +140,11 @@ const toolCallSchema = z.object({
     arguments: z.string(),
   }),
   thought_signature: z.string().optional(),
+  // Gemini OpenAI-compat-vorm: tool_calls[].extra_content.google.thought_signature.
+  // LiveKit-agents (Jarvis) stuurt de handtekening alleen zo terug (25-12).
+  extra_content: z.object({
+    google: z.object({ thought_signature: z.string().optional() }).passthrough().optional(),
+  }).passthrough().optional(),
 });
 
 const systemMessageSchema = z.object({
@@ -330,7 +335,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           id: tc.id,
           type: tc.type,
           function: tc.function,
-          thought_signature: tc.thought_signature,
+          thought_signature: tc.thought_signature ?? tc.extra_content?.google?.thought_signature,
         })) } : {}),
       };
     }
